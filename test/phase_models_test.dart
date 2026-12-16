@@ -107,23 +107,50 @@ List<int> _stagesByInterval(List<double> trigger) => [
 List<double> _only(int stage) =>
     [for (int s = 0; s < 5; s++) s == stage ? 100.0 : 0.0];
 
-/// 구간마다 [perSegment] 개씩인 RMSSD 값.
-List<double> _rmssd(int segments, {int perSegment = 10}) =>
-    [for (int i = 0; i < segments * perSegment; i++) 20.0 + i % 7];
+// ── RMSSD 시간 경과 ──
+// 계약(클라이언트 utils/ecg/feature_extraction.py whole()): 점 i 는 녹화의
+// [10·i 초, 10·i + 300 초) 5분 창의 RMSSD 다. 그래프에서 점 i 는 그 창의 가운데,
+// 2.5 + i/6 분에 놓인다. (구현의 상수·함수에서 가져오지 않는다.)
 
-/// 구간별 색 (구간 안의 점이 모두 같은 색인지도 본다).
-List<Color> _segmentColors(MultiColorLineChartModel m, int segments,
-    {int perSegment = 10}) {
-  expect(m.dataList.length, segments * perSegment);
-  final colors = <Color>[];
-  for (int s = 0; s < segments; s++) {
-    final points = m.dataList.sublist(s * perSegment, (s + 1) * perSegment);
-    expect({for (final p in points) p.lineColor}.length, 1,
-        reason: '${s + 1}번째 구간의 색이 섞였다');
-    colors.add(points.first.lineColor);
-  }
-  return colors;
+/// 녹화 [minutes] 분에서 클라이언트가 내는 RMSSD 점 개수.
+int _rmssdCount(double minutes) {
+  final seconds = minutes * 60;
+  return seconds < 300 ? 0 : ((seconds - 300) / 10).floor() + 1;
 }
+
+/// RMSSD 값 [n] 개.
+List<double> _rmssd(int n) => [for (int i = 0; i < n; i++) 20.0 + i % 7];
+
+/// 점 i 의 시각(분).
+double _x(int i) => 2.5 + i / 6;
+
+/// 시각 x 가 든 구간 (경계 [b] 는 오름차순; 마지막 구간은 끝 너머까지).
+int _segmentOf(double x, List<double> b) {
+  var s = 0;
+  while (s + 2 < b.length && x >= b[s + 1]) {
+    s++;
+  }
+  return s;
+}
+
+/// 점마다: 제 시각에 있고, 값이 그대로이고, 제 시각이 든 구간의 색이다.
+void _expectPlacedByTime(MultiColorLineChartModel m, List<double> values,
+    List<double> boundaries) {
+  expect(m.dataList.length, values.length);
+  for (int i = 0; i < values.length; i++) {
+    final p = m.dataList[i];
+    expect(p.x, closeTo(_x(i), 1e-9), reason: '점 $i 의 시각');
+    expect(p.y, values[i], reason: '점 $i 의 값');
+    expect(p.lineColor, kSegmentColors[_segmentOf(_x(i), boundaries)],
+        reason: '점 $i (${_x(i).toStringAsFixed(2)}분) 의 색');
+  }
+}
+
+/// 구간별 점 개수 (색으로 센다).
+List<int> _pointsPerSegment(MultiColorLineChartModel m, int segments) => [
+      for (int s = 0; s < segments; s++)
+        m.dataList.where((p) => p.lineColor == kSegmentColors[s]).length,
+    ];
 
 void main() {
   group('phase 모델 4종 (topography, connectivity, connectivity2, faa)', () {
@@ -465,36 +492,64 @@ void main() {
     });
   });
 
-  group('MultiColorLineChartModel (RMSSD 구간 색)', () {
-    MultiColorLineChartModel build(List<double> intervals, int segments,
+  group('MultiColorLineChartModel (RMSSD 시간축과 구간 색)', () {
+    MultiColorLineChartModel build(List<double> intervals, List<dynamic> values,
             {double maxX = 50}) =>
-        MultiColorLineChartModel.fromJson(_rmssd(segments),
+        MultiColorLineChartModel.fromJson(values,
             finalAxisMaxX: maxX, intervals: intervals);
 
-    test('9-phase: 구간 9개가 팔레트 순서대로 서로 다른 색이다', () {
-      final intervals = _evenTrigger(10, minutes: 5);
-      final m = build(intervals, 9);
-      final colors = _segmentColors(m, 9);
-      expect(colors, kSegmentColors);
-      expect({for (final c in colors) c.toARGB32()}.length, 9);
-      expect(m.intervalX, intervals);
-      expect(m.maxX, 45);
-      // 구간 s 의 점은 경계 s ~ s+1 사이에 놓인다.
-      for (int s = 0; s < 9; s++) {
-        expect(m.dataList[s * 10].x, intervals[s]);
-        expect(m.dataList[s * 10 + 9].x, intervals[s + 1]);
+    test('점은 제 시각(5분 창의 가운데)에 놓인다: 2.5분부터 10초 간격', () {
+      // 9-phase, 길이가 다른 phase (마지막 회복은 3분), 녹화 64.35분.
+      const intervals = [0.0, 8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 61.0, 64.0];
+      final values = _rmssd(_rmssdCount(64.35));
+      expect(values.length, 357); // 전제: 클라이언트가 내는 개수
+      final m = build(intervals, values);
+      _expectPlacedByTime(m, values, intervals);
+      expect(m.dataList.first.x, 2.5);
+      expect(m.dataList.last.x, closeTo(61.83, 0.01)); // 녹화 끝 2.5분 전
+      expect(m.minX, 0);
+      expect(m.maxX, 64); // 축은 마지막 경계(원본 파일 길이, 분 단위 내림)까지
+    });
+
+    test('점 개수가 아니라 시각으로 phase 를 나눈다 (phase 길이가 다를 때)', () {
+      const intervals = [0.0, 8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 61.0, 64.0];
+      final m = build(intervals, _rmssd(_rmssdCount(64.35)));
+      // 8분 phase 는 48점, 5분 phase 는 30점, 마지막 3분 phase 는 녹화 끝 2.5분 전까지라 6점.
+      // (예전 방식은 모두 39~40점씩이었다.) 첫 phase 는 2.5분부터라 33점.
+      expect(_pointsPerSegment(m, 9), [33, 48, 48, 48, 48, 48, 48, 30, 6]);
+      // 3분 걸린 phase 와 8분 걸린 phase 를 구분한다: 61분 이후의 점만 마지막 색이다.
+      for (final p in m.dataList) {
+        expect(p.lineColor == kSegmentColors[8], p.x >= 61, reason: '${p.x}분');
       }
     });
 
-    test('1/3/5/6-phase: 구간과 색이 예전과 같다', () {
+    test('9-phase: 구간 9개가 팔레트 순서대로 서로 다른 색이다', () {
+      final intervals = _evenTrigger(10, minutes: 5); // 0 ~ 45분
+      final values = _rmssd(_rmssdCount(45));
+      final m = build(intervals, values);
+      _expectPlacedByTime(m, values, intervals);
+      final order = <Color>[];
+      for (final p in m.dataList) {
+        if (order.isEmpty || order.last != p.lineColor) order.add(p.lineColor);
+      }
+      expect(order, kSegmentColors); // 시간 순으로 9색이 한 번씩
+      expect({for (final c in order) c.toARGB32()}.length, 9);
+      expect(m.intervalX, intervals);
+      expect(m.maxX, 45);
+    });
+
+    test('1/3/5/6-phase: 색은 예전과 같다 (앞 6색)', () {
       const oldColors = [
         Colors.red, Colors.orange, Colors.yellow,
         Colors.green, Colors.blue, Colors.purple,
       ];
       for (final segments in [1, 3, 5, 6]) {
         final intervals = _evenTrigger(segments + 1, minutes: 5);
-        final m = build(intervals, segments);
-        expect(_segmentColors(m, segments), oldColors.sublist(0, segments),
+        final values = _rmssd(_rmssdCount(segments * 5.0));
+        final m = build(intervals, values);
+        _expectPlacedByTime(m, values, intervals);
+        expect({for (final p in m.dataList) p.lineColor},
+            oldColors.sublist(0, segments).toSet(),
             reason: '$segments-phase');
         expect(identical(m.intervalX, intervals), isTrue,
             reason: '$segments-phase');
@@ -504,22 +559,74 @@ void main() {
 
     test('경계 11개 이상: 구간은 9개이고 9번째가 녹화 끝까지 간다', () {
       final intervals = _evenTrigger(12, minutes: 5); // 0 ~ 55분
-      final m = build(intervals, 9);
-      expect(m.intervalX, [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 55.0]);
+      final values = _rmssd(_rmssdCount(55));
+      final m = build(intervals, values);
+      const used = [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 55.0];
+      expect(m.intervalX, used);
       expect(m.maxX, 55);
-      expect(_segmentColors(m, 9), kSegmentColors);
-      expect(m.dataList[80].x, 40);
-      expect(m.dataList.last.x, 55);
+      _expectPlacedByTime(m, values, used);
+      expect(m.dataList.last.lineColor, kSegmentColors[8]);
+      expect(m.dataList.where((p) => p.x >= 40).every((p) => p.lineColor == kSegmentColors[8]), isTrue);
       // 받은 목록은 건드리지 않는다.
       expect(intervals.length, 12);
     });
 
-    test('trigger 가 없으면 예전처럼 5등분한다', () {
-      final m = build(const [], 5, maxX: 50);
+    test('trigger 가 없으면 finalAxisMaxX 를 5등분한 구간으로 색을 나눈다', () {
+      final values = _rmssd(_rmssdCount(50));
+      final m = build(const [], values, maxX: 50);
       expect(m.intervalX, [0.0, 10.0, 20.0, 30.0, 40.0, 50.0]);
-      expect(_segmentColors(m, 5), [
-        Colors.red, Colors.orange, Colors.yellow, Colors.green, Colors.blue,
-      ]);
+      _expectPlacedByTime(m, values, m.intervalX);
+      expect(m.maxX, 50);
+    });
+
+    test('점이 마지막 경계보다 뒤에 있으면 축을 늘려 잘리지 않게 한다', () {
+      final values = _rmssd(_rmssdCount(64));
+      final m = build(const [], values, maxX: 50); // 녹화 길이를 모르는 옛 세션
+      expect(m.dataList.last.x, greaterThan(50));
+      expect(m.maxX, m.dataList.last.x);
+      expect(m.dataList.last.lineColor, kSegmentColors[4]); // 마지막 구간의 색
+    });
+
+    test('점이 phase 수보다 적어도 시각대로 놓인다 (빈 phase 는 범례에만)', () {
+      final intervals = [for (int k = 0; k <= 9; k++) k.toDouble()]; // 1분짜리 phase 9개
+      final values = _rmssd(_rmssdCount(9)); // 25점, 2.5 ~ 6.5분
+      final m = build(intervals, values);
+      _expectPlacedByTime(m, values, intervals);
+      expect({for (final p in m.dataList) p.lineColor},
+          {for (final s in [2, 3, 4, 5, 6]) kSegmentColors[s]});
+      expect(m.intervalX.length, 10); // 범례는 9구간 그대로
+    });
+
+    test('빈 목록, 값이 없는 점', () {
+      final empty = build(const [0.0, 10.0], const []);
+      expect(empty.dataList, isEmpty);
+      expect(empty.maxX, 50);
+      // 값이 없는 점은 빈 점(NaN)이 되어 선이 끊기고, 뒤 점은 제 시각에 그대로 놓인다.
+      final m = build(const [0.0, 10.0], [20.0, null, 22, 23.5, 'x', double.infinity]);
+      expect([for (final p in m.dataList) p.x],
+          [for (int i = 0; i < 6; i++) closeTo(_x(i), 1e-9)]);
+      expect([for (final p in m.dataList) p.y.isNaN], [false, true, false, false, true, true]);
+      expect([for (final p in m.dataList.where((p) => !p.y.isNaN)) p.y], [20.0, 22.0, 23.5]);
+      expect([m.minY, m.maxY], [20.0 - 0.7, 23.5 + 0.7]); // 빈 점은 세로축에 들어가지 않는다
+      expect(m.maxX, 10); // 축을 늘리는 것도 값이 있는 점만 본다
+      expect(build(const [0.0, 10.0], [null, null]).dataList, isEmpty);
+    });
+
+    test('같은 경계가 겹치면(길이 0 인 phase) 그 phase 에는 점이 없다', () {
+      const intervals = [0.0, 8.0, 8.0, 16.0, 20.0];
+      final m = build(intervals, _rmssd(_rmssdCount(20.5)));
+      expect(m.dataList.any((p) => p.lineColor == kSegmentColors[1]), isFalse);
+      expect(m.dataList.where((p) => p.x >= 8 && p.x < 16).every((p) => p.lineColor == kSegmentColors[2]), isTrue);
+    });
+
+    test('세로축: 값의 범위에 위아래로 한 칸(범위/5)씩 여유', () {
+      final m = build(const [0.0, 10.0], [10.0, 20.0, 15.0]);
+      expect(m.intervalY, 2.0);
+      expect(m.minY, 8.0);
+      expect(m.maxY, 22.0);
+      final flat = build(const [0.0, 10.0], [7.0, 7.0]);
+      expect(flat.intervalY, 1.0);
+      expect([flat.minY, flat.maxY], [6.0, 8.0]);
     });
   });
 }
