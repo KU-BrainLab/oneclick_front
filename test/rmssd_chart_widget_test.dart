@@ -102,6 +102,23 @@ void main() {
     expect(drawn.last.$3.toARGB32(), kSegmentColors[8].toARGB32());
   });
 
+  testWidgets('시각이 붙은 목록: 0분부터 녹화 끝까지 실제 점으로, 선분마다 그 시각의 phase 색', (tester) async {
+    // 클라이언트 beats.rmssd_curve 의 꼴: [[창 가운데 시각(초), 값], ...], 0초부터 10초 간격
+    final pts = [for (int k = 0; k * 10 <= 3861; k++) [k * 10.0, 20.0 + k % 7]];
+    final m = MultiColorLineChartModel.fromJson(pts, finalAxisMaxX: 64, intervals: nine);
+    final r = await _pump(tester, m);
+    expect(tester.takeException(), isNull);
+    final drawn = _drawn(r);
+    expect(drawn.length, pts.length - 1);
+    expect(drawn.first.$1, 0);
+    expect(drawn.last.$2, closeTo(3860 / 60, 1e-9));
+    for (final (x1, x2, color) in drawn) {
+      final phase = segmentAt(x1, nine);
+      expect(segmentAt(x2 - 1e-9, nine), phase, reason: '$x1..$x2 분');
+      expect(color.toARGB32(), kSegmentColors[phase].toARGB32(), reason: '$x1..$x2 분');
+    }
+  });
+
   testWidgets('점 하나, 둘, 없음, 값이 모두 없음: 예외 없이 그린다', (tester) async {
     for (final n in [1, 2]) {
       final m = MultiColorLineChartModel.fromJson(_values(n), finalAxisMaxX: 6, intervals: const [0.0, 6.0]);

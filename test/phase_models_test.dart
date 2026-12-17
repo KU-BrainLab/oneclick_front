@@ -738,4 +738,68 @@ void main() {
       expect([flat.minY, flat.maxY], [6.0, 8.0]);
     });
   });
+
+  // 2026-12 부터 클라이언트(beats.rmssd_curve)는 점마다 시각을 붙여 [[창 가운데 시각(초), 값], ...] 로
+  // 보낸다: 0초부터 녹화 끝까지 10초 간격, 양 끝 2.5분은 녹화 안에 든 부분만 쓴 창의 실제 값.
+  group('MultiColorLineChartModel (시각이 붙은 RMSSD 목록)', () {
+    MultiColorLineChartModel build(List<double> intervals, List<dynamic> values,
+            {double maxX = 50}) =>
+        MultiColorLineChartModel.fromJson(values,
+            finalAxisMaxX: maxX, intervals: intervals);
+
+    /// 녹화 [seconds] 초(첫 마커부터)에서 클라이언트가 보내는 목록.
+    List<List<double>> timed(double seconds) => [
+          for (int k = 0; k * 10 <= seconds; k++) [k * 10.0, 30.0 + k % 5],
+        ];
+
+    test('점은 붙은 시각에 놓이고 0분부터 녹화 끝까지 이어진다 (양 끝을 잇지 않는다)', () {
+      const intervals = [0.0, 8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 61.0, 64.0];
+      final pts = timed(3861); // 64.35분
+      final m = build(intervals, pts);
+      expect(m.dataList.length, pts.length);
+      for (int j = 0; j < pts.length; j++) {
+        final x = pts[j][0] / 60;
+        expect(m.dataList[j].x, closeTo(x, 1e-9), reason: '점 $j 의 시각');
+        expect(m.dataList[j].y, pts[j][1], reason: '점 $j 의 값');
+        expect(m.dataList[j].lineColor, kSegmentColors[_segmentOf(x, intervals)],
+            reason: '점 $j (${x.toStringAsFixed(2)}분) 의 색');
+      }
+      expect(m.dataList.first.x, 0);
+      expect(m.dataList.last.x, closeTo(3860 / 60, 1e-9));
+      // 마지막 점(64.33분)이 마지막 경계(64분, 원본 길이 내림)보다 뒤다: 실제 값이라 축을 늘려 보여 준다
+      expect(m.maxX, closeTo(3860 / 60, 1e-9));
+      // phase 마다 점 수가 시간에 비례한다 (8분 = 48점, 5분 = 30점, 마지막 3.33분은 21점)
+      expect(_pointsPerSegment(m, 9), [48, 48, 48, 48, 48, 48, 48, 30, 21]);
+    });
+
+    test('마지막 경계가 마지막 점보다 뒤면 축은 경계까지 (자료가 없는 곳은 비운다)', () {
+      final m = build(const [0.0, 10.0, 30.0], timed(1500)); // 25분 자료, 경계 30분
+      expect(m.dataList.last.x, closeTo(25, 1e-9));
+      expect(m.maxX, 30);
+    });
+
+    test('값이 없는 점은 선을 끊고, 시각을 알 수 없는 원소는 건너뛴다', () {
+      final m = build(const [0.0, 10.0], [
+        [0, 20.0], [10, null], [20, 22], ['x', 5.0], [30], 7, [40, double.infinity], [50, 25.5],
+      ]);
+      expect([for (final p in m.dataList) p.x],
+          [for (final s in [0, 10, 20, 40, 50]) closeTo(s / 60, 1e-9)]);
+      expect([for (final p in m.dataList) p.y.isNaN], [false, true, false, true, false]);
+      expect([m.minY, m.maxY], [20.0 - 1.1, 25.5 + 1.1]);
+      expect(m.maxX, 10);
+    });
+
+    test('값이 하나도 없거나 시각을 알 수 없으면 빈 그래프', () {
+      expect(build(const [0.0, 10.0], [[0, null], [10, 'x']]).dataList, isEmpty);
+      expect(build(const [0.0, 10.0], [['a', 1.0], <dynamic>[]]).dataList, isEmpty);
+    });
+
+    test('trigger 가 없으면 짐작한 5구간으로 색을 나누고, 점이 그보다 뒤면 축을 늘린다', () {
+      final m = build(const [], timed(3000), maxX: 40); // 50분 자료, 짐작한 축 40분
+      expect(m.intervalX, [0.0, 8.0, 16.0, 24.0, 32.0, 40.0]);
+      expect(m.dataList.last.x, closeTo(50, 1e-9));
+      expect(m.maxX, closeTo(50, 1e-9));
+      expect(m.dataList.where((p) => p.x >= 32).every((p) => p.lineColor == kSegmentColors[4]), isTrue);
+    });
+  });
 }

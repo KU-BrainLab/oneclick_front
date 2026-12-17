@@ -8,6 +8,10 @@ import 'package:omnifit_front/models/phase_defs.dart';
 /// 창을 10초씩 밀며 구한 RMSSD 다. 녹화의 0분은 첫 마커이고 trigger 경계와
 /// 같은 시간축이다. 다만 trigger 의 마지막 값은 원본 파일의 길이(분, 내림)라
 /// 첫 마커 앞 몇 초까지 들어 있다(main.py finalize_trigger).
+/// 2026-12 부터 클라이언트(beats.rmssd_curve)는 점마다 시각을 붙여 [[창 가운데
+/// 시각(초), RMSSD], ...] 로 보낸다: 0초부터 녹화 끝까지 10초 간격, 양 끝 2.5분은
+/// 녹화 안에 든 부분만 쓴 창의 실제 값. 값만 있는 목록은 그 전 세션(또는 이전
+/// 계산 ONECLICK_HRV_LEGACY=1)이다.
 const double kRmssdWindowMinutes = 5.0;
 const double kRmssdStepMinutes = 10.0 / 60.0;
 
@@ -57,6 +61,10 @@ class MultiColorLineChartModel {
   /// 마지막 창의 끝보다 뒤면 곡선이 그만큼(보통 10초 안) 일찍 끝난다. 값이 없는
   /// 점(null 등)은 빈 점으로 두어 선이 그 자리에서 끊긴다(그림에 없는 선을 긋지
   /// 않는다).
+  ///
+  /// 점마다 시각이 붙은 목록([[초, 값], ...], 위 머리말)은 그 시각에 그대로 놓는다.
+  /// 클라이언트가 양 끝까지 실제 값을 보내므로 잇지 않는다. 시각을 알 수 없는
+  /// 원소는 건너뛰고, 값이 없는 점은 위와 같이 선을 끊는다.
   factory MultiColorLineChartModel.fromJson(List<dynamic> actualDataList, {required double finalAxisMaxX, required List<double> intervals}) {
     MultiColorLineChartModel empty() => MultiColorLineChartModel(
         dataList: [], intervalX: [], intervalY: 1, minX: 0, maxX: finalAxisMaxX, minY: 0, maxY: 1);
@@ -82,11 +90,25 @@ class MultiColorLineChartModel {
       effectiveIntervals = List.generate(6, (i) => finalAxisMaxX * i / 5);
     }
 
+    // 점마다 시각이 붙은 목록인가 (첫 원소가 [초, 값])
+    final bool timed = actualDataList.first is List;
+
     double lastX = 0;
     int known = 0;
     for (int i = 0; i < actualDataList.length; i++) {
-      final value = actualDataList[i];
-      final double x = rmssdPointMinutes(i);
+      final dynamic item = actualDataList[i];
+      final double x;
+      final dynamic value;
+      if (timed) {
+        if (item is! List || item.length < 2) continue; // 시각을 알 수 없다: 그릴 자리가 없다
+        final dynamic seconds = item[0];
+        if (seconds is! num || !seconds.isFinite) continue;
+        x = seconds.toDouble() / 60.0;
+        value = item[1];
+      } else {
+        x = rmssdPointMinutes(i);
+        value = item;
+      }
       final Color color = colors[segmentAt(x, effectiveIntervals) % colors.length];
       if (value is! num || !value.isFinite) {
         // 값이 없는 점(null 등): 빈 점(NaN)으로 둔다. 차트는 빈 점에서 선을 끊는다
@@ -107,7 +129,8 @@ class MultiColorLineChartModel {
       return empty();
     }
 
-    // 양 끝 잇기. 앞 0 ~ 2.5분은 첫 점(첫 창 0~5분)의 값, 뒤는 마지막 점(마지막 창,
+    // 양 끝 잇기 (값만 있는 옛 목록만; 시각이 붙은 목록은 양 끝까지 실제 값이 있다).
+    // 앞 0 ~ 2.5분은 첫 점(첫 창 0~5분)의 값, 뒤는 마지막 점(마지막 창,
     // 녹화 끝에서 10초 안에 끝난다)의 값을 10초 간격으로 잇는다. 그 시각을 품는 창
     // 가운데 녹화 안에 드는 첫(마지막) 창의 값이지 새로 만든 값이 아니다. 끝 점에
     // 값이 없으면 그쪽은 잇지 않는다(값이 없는 자리에 선을 긋지 않는다).
@@ -116,7 +139,7 @@ class MultiColorLineChartModel {
     final int n = actualDataList.length;
     final first = actualDataList.first;
     final List<ChartData> head = [];
-    if (first is num && first.isFinite) {
+    if (!timed && first is num && first.isFinite) {
       for (int k = -edge; k < 0; k++) {
         final double x = math.max(0.0, rmssdPointMinutes(k));
         head.add(ChartData(x, first.toDouble(), colorAt(x)));
@@ -125,7 +148,7 @@ class MultiColorLineChartModel {
     final last = actualDataList.last;
     final List<ChartData> tail = [];
     double drawnEndX = lastX;
-    if (last is num && last.isFinite) {
+    if (!timed && last is num && last.isFinite) {
       // 뒤는 마지막 창의 끝(녹화 끝에서 10초 안)까지. 다만 trigger 가 준 마지막
       // 경계(녹화 끝, 분 단위 내림)가 마지막 점과 창 끝 사이면 경계까지만 — 곡선이
       // 축의 오른쪽 끝에 닿고 축 길이는 그대로다. trigger 가 없어 축 길이를 짐작한
