@@ -110,7 +110,10 @@ List<double> _only(int stage) =>
 // ── RMSSD 시간 경과 ──
 // 계약(클라이언트 utils/ecg/feature_extraction.py whole()): 점 i 는 녹화의
 // [10·i 초, 10·i + 300 초) 5분 창의 RMSSD 다. 그래프에서 점 i 는 그 창의 가운데,
-// 2.5 + i/6 분에 놓인다. (구현의 상수·함수에서 가져오지 않는다.)
+// 2.5 + i/6 분에 놓인다. 그 바깥은 끝 점의 값을 10초 간격으로 잇는다: 앞은 0분부터
+// 첫 값, 뒤는 마지막 창의 끝(마지막 점 + 2.5분, 단 마지막 경계가 그 사이에 있으면
+// 경계)까지 마지막 값. 끝 점에 값이 없으면 그쪽은 잇지 않는다.
+// (구현의 상수·함수에서 가져오지 않는다.)
 
 /// 녹화 [minutes] 분에서 클라이언트가 내는 RMSSD 점 개수.
 int _rmssdCount(double minutes) {
@@ -133,16 +136,40 @@ int _segmentOf(double x, List<double> b) {
   return s;
 }
 
-/// 점마다: 제 시각에 있고, 값이 그대로이고, 제 시각이 든 구간의 색이다.
+/// 앞을 잇는 점 수: 0, 1/6, …, 2.5 − 1/6 분 (2.5분 / 10초).
+const int _head = 15;
+
+/// 값 [n] 개(마지막 값 있음)일 때 뒤를 잇는 끝 시각: 마지막 창의 끝, 단 trigger 가
+/// 준 마지막 경계 [b].last 가 마지막 점과 창 끝 사이면 경계. trigger 가 없어 축을
+/// 짐작한 경우([clamp] = false)는 자르지 않는다.
+double _tailEnd(int n, List<double> b, {bool clamp = true}) {
+  final xl = _x(n - 1);
+  final windowEnd = xl + 2.5;
+  return (clamp && b.last >= xl && b.last < windowEnd) ? b.last : windowEnd;
+}
+
+/// 점마다 (값이 모두 있을 때): 앞 15점은 0분부터 10초 간격에 첫 값, 가운데 점 i 는
+/// 제 시각에 제 값, 뒤는 10초 간격에 마지막 값으로 끝 시각까지(10초 간격에 안
+/// 맞으면 마지막 하나는 끝 시각에 딱). 모두 제 시각이 든 구간의 색이다.
 void _expectPlacedByTime(MultiColorLineChartModel m, List<double> values,
-    List<double> boundaries) {
-  expect(m.dataList.length, values.length);
-  for (int i = 0; i < values.length; i++) {
-    final p = m.dataList[i];
-    expect(p.x, closeTo(_x(i), 1e-9), reason: '점 $i 의 시각');
-    expect(p.y, values[i], reason: '점 $i 의 값');
-    expect(p.lineColor, kSegmentColors[_segmentOf(_x(i), boundaries)],
-        reason: '점 $i (${_x(i).toStringAsFixed(2)}분) 의 색');
+    List<double> boundaries, {bool clamp = true}) {
+  final n = values.length;
+  final end = _tailEnd(n, boundaries, clamp: clamp);
+  final expected = <(double, double)>[
+    for (int k = 0; k < _head; k++) (k / 6, values.first),
+    for (int i = 0; i < n; i++) (_x(i), values[i]),
+    for (int k = 1; _x(n - 1) + k / 6 <= end + 1e-9; k++)
+      (_x(n - 1) + k / 6, values.last),
+  ];
+  if (expected.last.$1 < end - 1e-9) expected.add((end, values.last));
+  expect(m.dataList.length, expected.length);
+  for (int j = 0; j < expected.length; j++) {
+    final p = m.dataList[j];
+    final (x, y) = expected[j];
+    expect(p.x, closeTo(x, 1e-9), reason: '점 $j 의 시각');
+    expect(p.y, y, reason: '점 $j 의 값');
+    expect(p.lineColor, kSegmentColors[_segmentOf(x, boundaries)],
+        reason: '점 $j (${x.toStringAsFixed(2)}분) 의 색');
   }
 }
 
@@ -498,25 +525,31 @@ void main() {
         MultiColorLineChartModel.fromJson(values,
             finalAxisMaxX: maxX, intervals: intervals);
 
-    test('점은 제 시각(5분 창의 가운데)에 놓인다: 2.5분부터 10초 간격', () {
+    test('점은 제 시각(5분 창의 가운데)에 놓이고, 앞뒤 2.5분은 끝 점의 값으로 이어 축 양 끝에 닿는다', () {
       // 9-phase, 길이가 다른 phase (마지막 회복은 3분), 녹화 64.35분.
       const intervals = [0.0, 8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 61.0, 64.0];
       final values = _rmssd(_rmssdCount(64.35));
       expect(values.length, 357); // 전제: 클라이언트가 내는 개수
       final m = build(intervals, values);
       _expectPlacedByTime(m, values, intervals);
-      expect(m.dataList.first.x, 2.5);
-      expect(m.dataList.last.x, closeTo(61.83, 0.01)); // 녹화 끝 2.5분 전
+      expect(m.dataList[_head].x, 2.5); // 실제 첫 점 (첫 창 0~5분의 가운데)
+      expect(m.dataList[_head + 356].x, closeTo(61.83, 0.01)); // 실제 마지막 점: 녹화 끝 2.5분 전
+      expect(m.dataList.first.x, 0); // 곡선은 축 왼쪽 끝에서 시작한다
+      // 오른쪽은 마지막 경계(64분)까지 — 마지막 창의 끝(64.33분)보다 경계가 앞이다
+      expect(m.dataList.last.x, closeTo(64, 1e-9));
+      expect(m.dataList.take(_head).every((p) => p.y == values.first), isTrue);
+      expect(m.dataList.skip(_head + 357).every((p) => p.y == values.last), isTrue);
       expect(m.minX, 0);
-      expect(m.maxX, 64); // 축은 마지막 경계(원본 파일 길이, 분 단위 내림)까지
+      expect(m.maxX, 64); // 축은 마지막 경계(원본 파일 길이, 분 단위 내림)까지 그대로
     });
 
     test('점 개수가 아니라 시각으로 phase 를 나눈다 (phase 길이가 다를 때)', () {
       const intervals = [0.0, 8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 61.0, 64.0];
       final m = build(intervals, _rmssd(_rmssdCount(64.35)));
-      // 8분 phase 는 48점, 5분 phase 는 30점, 마지막 3분 phase 는 녹화 끝 2.5분 전까지라 6점.
-      // (예전 방식은 모두 39~40점씩이었다.) 첫 phase 는 2.5분부터라 33점.
-      expect(_pointsPerSegment(m, 9), [33, 48, 48, 48, 48, 48, 48, 30, 6]);
+      // 10초 간격이라 8분 phase 는 48점, 5분 phase 는 30점. 첫 phase 는 0~2.5분을 이어
+      // 48점, 마지막 3분 phase 는 61분부터 축 끝 64분까지 19점(끝 점 포함).
+      // (예전 방식은 모두 39~40점씩이었다.)
+      expect(_pointsPerSegment(m, 9), [48, 48, 48, 48, 48, 48, 48, 30, 19]);
       // 3분 걸린 phase 와 8분 걸린 phase 를 구분한다: 61분 이후의 점만 마지막 색이다.
       for (final p in m.dataList) {
         expect(p.lineColor == kSegmentColors[8], p.x >= 61, reason: '${p.x}분');
@@ -575,25 +608,85 @@ void main() {
       final values = _rmssd(_rmssdCount(50));
       final m = build(const [], values, maxX: 50);
       expect(m.intervalX, [0.0, 10.0, 20.0, 30.0, 40.0, 50.0]);
-      _expectPlacedByTime(m, values, m.intervalX);
+      _expectPlacedByTime(m, values, m.intervalX, clamp: false);
       expect(m.maxX, 50);
     });
 
-    test('점이 마지막 경계보다 뒤에 있으면 축을 늘려 잘리지 않게 한다', () {
+    test('곡선이 마지막 경계보다 뒤까지 가면 축을 늘려 잘리지 않게 한다 (마지막 창의 끝까지)', () {
       final values = _rmssd(_rmssdCount(64));
       final m = build(const [], values, maxX: 50); // 녹화 길이를 모르는 옛 세션
-      expect(m.dataList.last.x, greaterThan(50));
+      _expectPlacedByTime(m, values, m.intervalX, clamp: false);
+      expect(m.dataList[_head + values.length - 1].x, greaterThan(50)); // 실제 마지막 점
+      expect(m.dataList.last.x, closeTo(64, 1e-9)); // 마지막 창의 끝 = 녹화 끝
       expect(m.maxX, m.dataList.last.x);
       expect(m.dataList.last.lineColor, kSegmentColors[4]); // 마지막 구간의 색
     });
 
-    test('점이 phase 수보다 적어도 시각대로 놓인다 (빈 phase 는 범례에만)', () {
+    test('trigger 가 없어 축 길이를 짐작한 경우 그 짐작에 맞춰 자르지 않는다', () {
+      final values = _rmssd(_rmssdCount(52.4)); // 마지막 점 49.83분, 마지막 창의 끝 52.33분
+      final m = build(const [], values, maxX: 50); // 짐작한 축 50분이 그 사이
+      _expectPlacedByTime(m, values, m.intervalX, clamp: false);
+      expect(m.dataList.last.x, closeTo(52.33, 0.01));
+      expect(m.maxX, m.dataList.last.x);
+    });
+
+    test('trigger 의 마지막 경계가 마지막 점보다 앞이면 마지막 창의 끝까지 그리고 축을 늘린다', () {
+      const intervals = [0.0, 10.0, 40.0];
+      final values = _rmssd(_rmssdCount(50)); // 마지막 점 47.5분 > 경계 40분
+      final m = build(intervals, values);
+      _expectPlacedByTime(m, values, intervals);
+      expect(m.dataList.last.x, closeTo(50, 1e-9));
+      expect(m.maxX, closeTo(50, 1e-9));
+    });
+
+    test('마지막 경계가 마지막 점과 같으면 뒤는 잇지 않는다 (경계를 녹화 끝으로 믿는다)', () {
+      final m = build(const [0.0, 3.0], [20.0, 21.0, 22.0, 23.0]); // 마지막 점 3.0분 = 경계
+      expect(m.dataList.length, _head + 4);
+      expect(m.dataList.last.x, closeTo(3.0, 1e-9));
+      expect(m.dataList.last.y, 23.0);
+      expect(m.maxX, 3.0);
+    });
+
+    test('마지막 경계가 마지막 창의 끝보다 뒤면 창 끝까지만 잇는다 (자료가 없는 곳은 비운다)', () {
+      const intervals = [0.0, 10.0, 30.0]; // 경계는 30분인데 RMSSD 는 25분 녹화분
+      final values = _rmssd(_rmssdCount(25));
+      final m = build(intervals, values);
+      _expectPlacedByTime(m, values, intervals);
+      expect(m.dataList.last.x, closeTo(25, 1e-9));
+      expect(m.maxX, 30);
+    });
+
+    test('마지막 경계가 10초 칸 사이면 마지막 점을 경계에 딱 놓는다', () {
+      const intervals = [0.0, 9.05];
+      final values = _rmssd(_rmssdCount(10)); // 마지막 점 7.5분, 마지막 창의 끝 10분
+      final m = build(intervals, values);
+      _expectPlacedByTime(m, values, intervals);
+      final xs = [for (final p in m.dataList) p.x];
+      expect(xs.last, 9.05);
+      expect(xs[xs.length - 2], closeTo(9.0, 1e-9));
+      expect(m.maxX, 9.05);
+    });
+
+    test('점이 하나뿐이면 그 창(0~5분)을 그대로 그린다', () {
+      final m = build(const [0.0, 6.0], [42.0]);
+      expect(m.dataList.length, _head + 1 + 15);
+      expect(m.dataList.first.x, 0);
+      expect(m.dataList[_head].x, 2.5);
+      expect(m.dataList.last.x, closeTo(5, 1e-9));
+      expect(m.dataList.every((p) => p.y == 42.0), isTrue);
+      expect(m.maxX, 6);
+    });
+
+    test('점이 phase 수보다 적어도 시각대로 놓인다 (앞뒤를 이어 모든 phase 에 색이 있다)', () {
       final intervals = [for (int k = 0; k <= 9; k++) k.toDouble()]; // 1분짜리 phase 9개
       final values = _rmssd(_rmssdCount(9)); // 25점, 2.5 ~ 6.5분
       final m = build(intervals, values);
       _expectPlacedByTime(m, values, intervals);
-      expect({for (final p in m.dataList) p.lineColor},
-          {for (final s in [2, 3, 4, 5, 6]) kSegmentColors[s]});
+      expect({for (final p in m.dataList) p.lineColor}, kSegmentColors.toSet());
+      // 0 ~ 2.5분은 첫 창(0~5분)의 값, 6.5 ~ 9분은 마지막 창(4~9분)의 값
+      expect(m.dataList.where((p) => p.x < 2.5).every((p) => p.y == values.first), isTrue);
+      expect(m.dataList.where((p) => p.x > 6.5 + 1e-9).every((p) => p.y == values.last), isTrue);
+      expect(m.dataList.last.x, closeTo(9, 1e-9));
       expect(m.intervalX.length, 10); // 범례는 9구간 그대로
     });
 
@@ -602,14 +695,30 @@ void main() {
       expect(empty.dataList, isEmpty);
       expect(empty.maxX, 50);
       // 값이 없는 점은 빈 점(NaN)이 되어 선이 끊기고, 뒤 점은 제 시각에 그대로 놓인다.
+      // 첫 점은 값이 있어 앞 2.5분을 그 값으로 잇고, 마지막 점은 값이 없어 뒤는 잇지 않는다.
       final m = build(const [0.0, 10.0], [20.0, null, 22, 23.5, 'x', double.infinity]);
-      expect([for (final p in m.dataList) p.x],
-          [for (int i = 0; i < 6; i++) closeTo(_x(i), 1e-9)]);
-      expect([for (final p in m.dataList) p.y.isNaN], [false, true, false, false, true, true]);
-      expect([for (final p in m.dataList.where((p) => !p.y.isNaN)) p.y], [20.0, 22.0, 23.5]);
+      expect([for (final p in m.dataList) p.x], [
+        for (int k = 0; k < _head; k++) closeTo(k / 6, 1e-9),
+        for (int i = 0; i < 6; i++) closeTo(_x(i), 1e-9),
+      ]);
+      expect(m.dataList.take(_head).every((p) => p.y == 20.0), isTrue);
+      expect([for (final p in m.dataList.skip(_head)) p.y.isNaN], [false, true, false, false, true, true]);
+      expect([for (final p in m.dataList.skip(_head).where((p) => !p.y.isNaN)) p.y], [20.0, 22.0, 23.5]);
       expect([m.minY, m.maxY], [20.0 - 0.7, 23.5 + 0.7]); // 빈 점은 세로축에 들어가지 않는다
       expect(m.maxX, 10); // 축을 늘리는 것도 값이 있는 점만 본다
       expect(build(const [0.0, 10.0], [null, null]).dataList, isEmpty);
+    });
+
+    test('첫 점에 값이 없으면 앞은 잇지 않는다 (뒤는 잇는다)', () {
+      final m = build(const [0.0, 10.0], [null, 21.0, 22.0]);
+      expect(m.dataList.first.x, 2.5); // 첫 점(빈 점)부터 시작한다
+      expect(m.dataList.first.y.isNaN, isTrue);
+      expect(m.dataList.where((p) => p.x < 2.5), isEmpty);
+      // 뒤는 마지막 점(2.83분)의 값으로 마지막 창의 끝(5.33분)까지
+      expect(m.dataList.last.x, closeTo(_x(2) + 2.5, 1e-9));
+      expect(m.dataList.last.y, 22.0);
+      expect(m.dataList.length, 3 + 15);
+      expect(m.maxX, 10);
     });
 
     test('같은 경계가 겹치면(길이 0 인 phase) 그 phase 에는 점이 없다', () {

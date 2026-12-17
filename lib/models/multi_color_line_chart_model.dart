@@ -50,9 +50,13 @@ class MultiColorLineChartModel {
   /// 예전에는 점을 phase 마다 같은 개수로 나눠 각 phase 의 처음부터 끝까지
   /// 펼쳤다. phase 길이가 다르면(9-phase 의 마지막 회복은 3분, 앞 phase 는
   /// 8분 등) 곡선이 시간축에서 늘어나거나 줄고, 색이 실제 phase 와 어긋났다.
-  /// 5분 창이라 첫 점은 2.5분, 마지막 점은 녹화 끝 2.5분 전이다 — 곡선이 축의
-  /// 양 끝에 닿지 않는 것이 맞다. 값이 없는 점(null 등)은 빈 점으로 두어 선이
-  /// 그 자리에서 끊긴다(그림에 없는 선을 긋지 않는다).
+  /// 5분 창이라 점은 2.5분부터 녹화 끝 2.5분 전까지만 있다. 그 바깥 앞뒤
+  /// 2.5분에는 첫(마지막) 점의 값 — 그 시각을 품는 5분 창 가운데 녹화 안에 드는
+  /// 첫(마지막) 창의 값 — 을 이어 그려 곡선이 축의 양 끝까지 가게 한다. 자료가
+  /// 없는 곳은 비운다: 마지막 경계(원본 파일 길이라 첫 마커 앞 몇 초가 들어 있다)가
+  /// 마지막 창의 끝보다 뒤면 곡선이 그만큼(보통 10초 안) 일찍 끝난다. 값이 없는
+  /// 점(null 등)은 빈 점으로 두어 선이 그 자리에서 끊긴다(그림에 없는 선을 긋지
+  /// 않는다).
   factory MultiColorLineChartModel.fromJson(List<dynamic> actualDataList, {required double finalAxisMaxX, required List<double> intervals}) {
     MultiColorLineChartModel empty() => MultiColorLineChartModel(
         dataList: [], intervalX: [], intervalY: 1, minX: 0, maxX: finalAxisMaxX, minY: 0, maxY: 1);
@@ -73,7 +77,8 @@ class MultiColorLineChartModel {
     // Trigger 정보가 없으면 finalAxisMaxX 기준 5등분 (phase 수를 알 수 없는 옛
     // 세션용 대체 동작이라 5 를 그대로 둔다)
     List<double> effectiveIntervals = phaseBoundaries(intervals);
-    if (effectiveIntervals.length < 2) {
+    final bool guessedAxis = effectiveIntervals.length < 2;
+    if (guessedAxis) {
       effectiveIntervals = List.generate(6, (i) => finalAxisMaxX * i / 5);
     }
 
@@ -102,6 +107,46 @@ class MultiColorLineChartModel {
       return empty();
     }
 
+    // 양 끝 잇기. 앞 0 ~ 2.5분은 첫 점(첫 창 0~5분)의 값, 뒤는 마지막 점(마지막 창,
+    // 녹화 끝에서 10초 안에 끝난다)의 값을 10초 간격으로 잇는다. 그 시각을 품는 창
+    // 가운데 녹화 안에 드는 첫(마지막) 창의 값이지 새로 만든 값이 아니다. 끝 점에
+    // 값이 없으면 그쪽은 잇지 않는다(값이 없는 자리에 선을 긋지 않는다).
+    Color colorAt(double x) => colors[segmentAt(x, effectiveIntervals) % colors.length];
+    final int edge = (kRmssdWindowMinutes / 2 / kRmssdStepMinutes).round(); // 15점 = 2.5분
+    final int n = actualDataList.length;
+    final first = actualDataList.first;
+    final List<ChartData> head = [];
+    if (first is num && first.isFinite) {
+      for (int k = -edge; k < 0; k++) {
+        final double x = math.max(0.0, rmssdPointMinutes(k));
+        head.add(ChartData(x, first.toDouble(), colorAt(x)));
+      }
+    }
+    final last = actualDataList.last;
+    final List<ChartData> tail = [];
+    double drawnEndX = lastX;
+    if (last is num && last.isFinite) {
+      // 뒤는 마지막 창의 끝(녹화 끝에서 10초 안)까지. 다만 trigger 가 준 마지막
+      // 경계(녹화 끝, 분 단위 내림)가 마지막 점과 창 끝 사이면 경계까지만 — 곡선이
+      // 축의 오른쪽 끝에 닿고 축 길이는 그대로다. trigger 가 없어 축 길이를 짐작한
+      // 경우(5등분 대체)는 그 짐작에 맞춰 자르지 않는다.
+      final double windowEnd = rmssdPointMinutes(n - 1 + edge);
+      final double boundaryEnd = effectiveIntervals.last;
+      final double end = (!guessedAxis && boundaryEnd >= lastX)
+          ? math.min(windowEnd, boundaryEnd)
+          : windowEnd;
+      for (int k = n; k < n + edge; k++) {
+        final double x = rmssdPointMinutes(k);
+        if (x > end + 1e-9) break;
+        tail.add(ChartData(x, last.toDouble(), colorAt(x)));
+      }
+      if ((tail.isEmpty ? lastX : tail.last.x) < end - 1e-9) {
+        tail.add(ChartData(end, last.toDouble(), colorAt(end)));
+      }
+      drawnEndX = end;
+    }
+    dataList = [...head, ...dataList, ...tail];
+
     double intervalY = (overallMaxY > overallMinY) ? (overallMaxY - overallMinY) / 5.0 : 1;
     if (intervalY == 0) intervalY = 1;
 
@@ -113,9 +158,9 @@ class MultiColorLineChartModel {
       intervalX: effectiveIntervals,
       intervalY: intervalY,
       minX: 0.0,
-      // 축은 녹화 끝(마지막 경계)까지다. 점이 그보다 뒤에 있으면(경계 정보가
+      // 축은 녹화 끝(마지막 경계)까지다. 곡선이 그보다 뒤까지 가면(경계 정보가
       // 없거나 녹화보다 짧을 때) 잘리지 않게 축을 늘린다.
-      maxX: math.max(effectiveIntervals.last, lastX),
+      maxX: math.max(effectiveIntervals.last, drawnEndX),
       minY: overallMinY,
       maxY: overallMaxY,
     );

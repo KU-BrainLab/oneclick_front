@@ -85,6 +85,23 @@ void main() {
     expect(drawn.length, m.dataList.length - 1 - 32); // 빈 점 31개에 닿는 선분 32개가 빠진다
   });
 
+  testWidgets('곡선이 축 왼쪽 끝(0분)에서 오른쪽 끝(마지막 경계)까지 끊김 없이 이어진다', (tester) async {
+    final m = MultiColorLineChartModel.fromJson(_values(_count(64.35)), finalAxisMaxX: 64, intervals: nine);
+    final r = await _pump(tester, m);
+    expect(tester.takeException(), isNull);
+    final drawn = _drawn(r);
+    expect(m.minX, 0);
+    expect(m.maxX, 64);
+    expect(drawn.first.$1, 0);
+    expect(drawn.last.$2, closeTo(64, 1e-9));
+    for (int j = 1; j < drawn.length; j++) {
+      expect(drawn[j].$1, drawn[j - 1].$2, reason: '선분 $j 앞이 끊겼다');
+    }
+    // 앞 2.5분은 Baseline 색, 뒤(61분~)는 마지막 회복 색
+    expect(drawn.first.$3.toARGB32(), kSegmentColors[0].toARGB32());
+    expect(drawn.last.$3.toARGB32(), kSegmentColors[8].toARGB32());
+  });
+
   testWidgets('점 하나, 둘, 없음, 값이 모두 없음: 예외 없이 그린다', (tester) async {
     for (final n in [1, 2]) {
       final m = MultiColorLineChartModel.fromJson(_values(n), finalAxisMaxX: 6, intervals: const [0.0, 6.0]);
